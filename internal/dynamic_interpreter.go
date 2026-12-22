@@ -26,9 +26,12 @@ type PanicInfo struct {
 }
 
 type CallStackFrame struct {
-	Function    *ssa.Function
-	LocalMemory map[string]symbolic.SymbolicExpression
-	ReturnValue symbolic.SymbolicExpression
+	Function     *ssa.Function
+	LocalMemory  map[string]symbolic.SymbolicExpression
+	ReturnValue  symbolic.SymbolicExpression
+	ReturnValues []expr
+	callResults  map[*ssa.Call][]expr
+	call         *ssa.Call
 
 	Block     *ssa.BasicBlock
 	PrevBlock *ssa.BasicBlock
@@ -48,6 +51,7 @@ func (interpreter Interpreter) Clone() Interpreter {
 	clone := interpreter
 	clone.CallStack = make([]CallStackFrame, len(interpreter.CallStack))
 	for i, frame := range interpreter.CallStack {
+		frame.callResults = maps.Clone(frame.callResults)
 		frame.LocalMemory = maps.Clone(frame.LocalMemory)
 		frame.BlockVisits = maps.Clone(frame.BlockVisits)
 		clone.CallStack[i] = frame
@@ -61,11 +65,11 @@ func symbolicType(tpe types.Type) symbolic.ExpressionType {
 		panic(fmt.Sprintf("unsupported type %s", tpe))
 	}
 	switch {
-	case basic.Info() & types.IsInteger != 0:
+	case basic.Info()&types.IsInteger != 0:
 		return symbolic.IntType
-	case basic.Info() & types.IsBoolean != 0:
+	case basic.Info()&types.IsBoolean != 0:
 		return symbolic.BoolType
-	case basic.Info() & types.IsFloat != 0:
+	case basic.Info()&types.IsFloat != 0:
 		return symbolic.FloatType
 	}
 	panic(fmt.Sprintf("unsupported type %s", tpe))
@@ -151,14 +155,26 @@ func (interpreter *Interpreter) interpretDynamically(element ssa.Instruction) []
 		}
 		frame.InstrIdx = idx
 	case *ssa.Return:
-		switch len(instr.Results) {
-		case 0:
-		case 1:
-			frame.ReturnValue = interpreter.resolveExpression(instr.Results[0])
-		default:
-			panic("multiple return values are not supported")
+		for _, r := range instr.Results {
+			frame.ReturnValues = append(frame.ReturnValues, interpreter.resolveExpression(r))
+		}
+		if len(frame.ReturnValues) == 1 {
+			frame.ReturnValue = frame.ReturnValues[0]
 		}
 		frame.Block = nil
+		if frame.call != nil {
+			interpreter.CallStack = interpreter.CallStack[:len(interpreter.CallStack)-1]
+			caller := &interpreter.CallStack[len(interpreter.CallStack)-1]
+			if len(frame.ReturnValues) > 1 {
+				caller.callResults[frame.call] = frame.ReturnValues
+			} else if frame.ReturnValue != nil {
+				caller.LocalMemory[frame.call.Name()] = frame.ReturnValue
+			}
+		}
+	case *ssa.Call:
+		return interpreter.call(instr)
+	case *ssa.Extract:
+		frame.LocalMemory[instr.Name()] = frame.callResults[instr.Tuple.(*ssa.Call)][instr.Index]
 	case *ssa.MakeInterface:
 	case *ssa.Panic:
 		interpreter.Panic = &PanicInfo{Message: panicMessage(instr.X)}
@@ -225,4 +241,37 @@ func (interpreter *Interpreter) resolveExpression(value ssa.Value) symbolic.Symb
 		}
 	}
 	panic(fmt.Sprintf("cannot resolve value %s", value))
+}
+
+type expr = symbolic.SymbolicExpression
+
+const maxCallDepth = 50
+
+func newFrame(fn *ssa.Function) CallStackFrame {
+	return CallStackFrame{
+		Function:    fn,
+		Block:       fn.Blocks[0],
+		BlockVisits: map[*ssa.BasicBlock]int{fn.Blocks[0]: 1},
+		LocalMemory: make(map[string]expr),
+		callResults: make(map[*ssa.Call][]expr),
+	}
+}
+
+func (i *Interpreter) call(c *ssa.Call) []Interpreter {
+	common := c.Common()
+	if len(i.CallStack) >= maxCallDepth {
+		return nil
+	}
+	fn := common.StaticCallee()
+	var args []expr
+	for _, arg := range common.Args {
+		args = append(args, i.resolveExpression(arg))
+	}
+	frame := newFrame(fn)
+	frame.call = c
+	for j, p := range fn.Params {
+		frame.LocalMemory[p.Name()] = args[j]
+	}
+	i.CallStack = append(i.CallStack, frame)
+	return []Interpreter{*i}
 }

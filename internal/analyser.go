@@ -70,18 +70,11 @@ func (analyser *Analyser) push(state Interpreter) {
 }
 
 func newInterpreter(analyser *Analyser) Interpreter {
-	locals := make(map[string]symbolic.SymbolicExpression)
+	frame := newFrame(analyser.Function)
 	for _, param := range analyser.Function.Params {
-		locals[param.Name()] = symbolic.NewSymbolicVariable(param.Name(), symbolicType(param.Type()))
+		frame.LocalMemory[param.Name()] = symbolic.NewSymbolicVariable(param.Name(), symbolicType(param.Type()))
 	}
-
-	return Interpreter{
-		CallStack: []CallStackFrame{{
-			Function:    analyser.Function,
-			LocalMemory: locals,
-			Block:       analyser.Function.Blocks[0],
-			BlockVisits: make(map[*xssa.BasicBlock]int),
-		}},
+	return Interpreter{CallStack: []CallStackFrame{frame},
 		Analyser:      analyser,
 		PathCondition: symbolic.NewBoolConstant(true),
 	}
