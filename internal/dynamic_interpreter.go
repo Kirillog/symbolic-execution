@@ -17,7 +17,8 @@ type Interpreter struct {
 	CallStack     []CallStackFrame
 	Analyser      *Analyser
 	PathCondition symbolic.SymbolicExpression
-	Heap          memory.Memory
+	Heap          *memory.SymbolicMemory
+	locations     map[*symbolic.Ref]memory.Address
 	Panic         *PanicInfo
 }
 
@@ -49,6 +50,8 @@ func (frame *CallStackFrame) enter(block *ssa.BasicBlock) {
 
 func (interpreter Interpreter) Clone() Interpreter {
 	clone := interpreter
+	clone.Heap = interpreter.Heap.Clone()
+	clone.locations = maps.Clone(interpreter.locations)
 	clone.CallStack = make([]CallStackFrame, len(interpreter.CallStack))
 	for i, frame := range interpreter.CallStack {
 		frame.callResults = maps.Clone(frame.callResults)
@@ -59,12 +62,31 @@ func (interpreter Interpreter) Clone() Interpreter {
 	return clone
 }
 
-func symbolicType(tpe types.Type) symbolic.ExpressionType {
+func (a *Analyser) symbolicType(tpe types.Type) symbolic.ExpressionType {
+	switch t := tpe.Underlying().(type) {
+	case *types.Pointer:
+		return symbolic.PtrT{Elem: a.symbolicType(t.Elem())}
+	case *types.Interface:
+		return symbolic.PtrT{Elem: symbolic.AddrType}
+	case *types.Struct:
+		if st := a.structs[t]; st != nil {
+			return st
+		}
+		st := &symbolic.StructT{Name: tpe.String()}
+		a.structs[t] = st
+		for f := range t.NumFields() {
+			st.Fields = append(st.Fields, a.symbolicType(t.Field(f).Type()))
+		}
+		return st
+	}
+
 	basic, ok := tpe.Underlying().(*types.Basic)
 	if !ok {
 		panic(fmt.Sprintf("unsupported type %s", tpe))
 	}
 	switch {
+	case basic.Info()&types.IsString != 0:
+		return symbolic.StringType
 	case basic.Info()&types.IsInteger != 0:
 		return symbolic.IntType
 	case basic.Info()&types.IsBoolean != 0:
@@ -105,7 +127,11 @@ func (interpreter *Interpreter) interpretDynamically(element ssa.Instruction) []
 			panic(fmt.Sprintf("unsupported binary operator %s", instr.Op))
 		}
 		left, right := interpreter.resolveExpression(instr.X), interpreter.resolveExpression(instr.Y)
-		frame.LocalMemory[instr.Name()] = symbolic.NewBinaryOperation(left, right, op)
+		if _, pointer := left.Type().(symbolic.PtrT); pointer {
+			frame.LocalMemory[instr.Name()] = interpreter.comparePointers(left, right, op)
+		} else {
+			frame.LocalMemory[instr.Name()] = binary(left, right, op)
+		}
 
 		if (op == symbolic.DIV || op == symbolic.MOD) && right.Type() == symbolic.IntType && !isNonZeroConstant(right) {
 			isZero := symbolic.NewBinaryOperation(right, symbolic.NewIntConstant(0), symbolic.EQ)
@@ -119,6 +145,10 @@ func (interpreter *Interpreter) interpretDynamically(element ssa.Instruction) []
 	case *ssa.UnOp:
 		operand := interpreter.resolveExpression(instr.X)
 		switch instr.Op {
+		case token.MUL:
+			addr := interpreter.address(operand)
+			frame.LocalMemory[instr.Name()] = interpreter.load(addr)
+			return interpreter.nonNil(addr.Ref)
 		case token.SUB:
 			frame.LocalMemory[instr.Name()] = &symbolic.NegateOperation{Operand: operand}
 		case token.NOT:
@@ -176,6 +206,21 @@ func (interpreter *Interpreter) interpretDynamically(element ssa.Instruction) []
 	case *ssa.Extract:
 		frame.LocalMemory[instr.Name()] = frame.callResults[instr.Tuple.(*ssa.Call)][instr.Index]
 	case *ssa.MakeInterface:
+	case *ssa.Convert:
+		frame.LocalMemory[instr.Name()] = interpreter.resolveExpression(instr.X)
+	case *ssa.Alloc:
+		frame.LocalMemory[instr.Name()] = interpreter.Heap.Allocate(interpreter.Analyser.symbolicType(instr.Type().Underlying().(*types.Pointer).Elem()))
+	case *ssa.Field:
+		frame.LocalMemory[instr.Name()] = interpreter.resolveExpression(instr.X).(*memory.StructValue).Field(instr.Field)
+	case *ssa.FieldAddr:
+		addr := interpreter.address(interpreter.resolveExpression(instr.X))
+		frame.LocalMemory[instr.Name()] = interpreter.pointer(addr.Field(instr.Field))
+		return interpreter.nonNil(addr.Ref)
+	case *ssa.Store:
+		addr := interpreter.address(interpreter.resolveExpression(instr.Addr))
+		states := interpreter.nonNil(addr.Ref)
+		states[0].Heap.Write(addr, interpreter.resolveExpression(instr.Val))
+		return states
 	case *ssa.Panic:
 		interpreter.Panic = &PanicInfo{Message: panicMessage(instr.X)}
 		frame.Block = nil
@@ -225,7 +270,12 @@ func panicMessage(value ssa.Value) string {
 func (interpreter *Interpreter) resolveExpression(value ssa.Value) symbolic.SymbolicExpression {
 	switch value := value.(type) {
 	case *ssa.Const:
-		switch symbolicType(value.Type()) {
+		if value.IsNil() {
+			return memory.Zero(interpreter.Analyser.symbolicType(value.Type()))
+		}
+		switch interpreter.Analyser.symbolicType(value.Type()) {
+		case symbolic.StringType:
+			return &symbolic.StringConstant{Value: constant.StringVal(value.Value)}
 		case symbolic.IntType:
 			return symbolic.NewIntConstant(value.Int64())
 		case symbolic.BoolType:
@@ -274,4 +324,86 @@ func (i *Interpreter) call(c *ssa.Call) []Interpreter {
 	}
 	i.CallStack = append(i.CallStack, frame)
 	return []Interpreter{*i}
+}
+
+var zero = symbolic.NullAddr
+
+func binary(x, y expr, op symbolic.BinaryOperator) expr { return symbolic.NewBinaryOperation(x, y, op) }
+
+func (i *Interpreter) comparePointers(x, y expr, op symbolic.BinaryOperator) expr {
+	a, b := i.address(x), i.address(y)
+	if a.Slot != b.Slot || len(a.Indices) != len(b.Indices) || a.Ref.Type() != b.Ref.Type() {
+		return symbolic.NewBoolConstant(op == symbolic.NE)
+	}
+	same := binary(a.Ref, b.Ref, symbolic.EQ)
+	for j, index := range a.Indices {
+		same = and(same, binary(index, b.Indices[j], symbolic.EQ))
+	}
+	if op == symbolic.NE {
+		return symbolic.NewLogicalOperation([]expr{same}, symbolic.NOT)
+	}
+	return same
+}
+
+func and(xs ...expr) expr { return symbolic.NewLogicalOperation(xs, symbolic.AND) }
+
+func (i *Interpreter) require(cond expr) { i.PathCondition = and(i.PathCondition, cond) }
+
+func (i *Interpreter) fail(message string) []Interpreter {
+	i.Panic = &PanicInfo{Message: message}
+	i.CallStack[len(i.CallStack)-1].Block = nil
+	return []Interpreter{*i}
+}
+
+func (i *Interpreter) guard(cond expr, message string) []Interpreter {
+	bad := i.assume(symbolic.NewLogicalOperation([]expr{cond}, symbolic.NOT))
+	i.require(cond)
+	return append([]Interpreter{*i}, bad.fail(message)...)
+}
+
+func (i *Interpreter) nonNil(ref *symbolic.Ref) []Interpreter {
+	if isNonZeroConstant(ref.Addr) {
+		return []Interpreter{*i}
+	}
+	return i.guard(binary(ref, memory.Zero(ref.Type()), symbolic.NE), "invalid memory address or nil pointer dereference")
+}
+
+func (i *Interpreter) pointer(addr memory.Address) *symbolic.Ref {
+	ref := &symbolic.Ref{Addr: addr.Ref.Addr, ExprType: addr.Elem}
+	i.locations[ref] = addr
+	return ref
+}
+
+func (i *Interpreter) address(x expr) memory.Address {
+	ref, ok := x.(*symbolic.Ref)
+	if !ok {
+		ref = &symbolic.Ref{Addr: x, ExprType: x.Type().(symbolic.PtrT).Elem}
+	}
+	if addr, ok := i.locations[ref]; ok {
+		return addr
+	}
+	return memory.Root(ref)
+}
+
+func (i *Interpreter) load(addr memory.Address) expr {
+	value := i.Heap.Read(addr)
+	access, ok := value.(*symbolic.ArrayAccess)
+	if !ok {
+		return value
+	}
+	if _, pointer := value.Type().(symbolic.PtrT); !pointer {
+		return value
+	}
+	var region expr = access.Array
+	for {
+		parent, nested := region.(*symbolic.ArrayAccess)
+		if !nested {
+			break
+		}
+		region = parent.Array
+	}
+	if _, input := region.(*symbolic.SymbolicVariable); input {
+		i.require(&symbolic.BinaryOperation{Left: value, Right: zero, Operator: symbolic.LE})
+	}
+	return value
 }

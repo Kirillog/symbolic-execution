@@ -2,6 +2,8 @@ package internal
 
 import (
 	"container/heap"
+	"go/types"
+	"symbolic-execution-course/internal/memory"
 	"symbolic-execution-course/internal/ssa"
 	"symbolic-execution-course/internal/symbolic"
 	"symbolic-execution-course/internal/translator"
@@ -11,6 +13,7 @@ import (
 )
 
 type Analyser struct {
+	structs      map[*types.Struct]*symbolic.StructT
 	Function     *xssa.Function
 	StatesQueue  PriorityQueue
 	PathSelector PathSelector
@@ -41,7 +44,9 @@ func Analyse(source string, functionName string) []Interpreter {
 		satisfiable:  make(map[symbolic.SymbolicExpression]bool),
 		sessions:     make(map[sessionOpt]*solverSession),
 	}
-	analyser.push(newInterpreter(analyser))
+	for _, state := range analyser.initialStates() {
+		analyser.push(state)
+	}
 
 	for step := 0; step < maxSteps && analyser.StatesQueue.Len() > 0; step++ {
 		state := heap.Pop(&analyser.StatesQueue).(*Item).value
@@ -69,14 +74,34 @@ func (analyser *Analyser) push(state Interpreter) {
 	})
 }
 
-func newInterpreter(analyser *Analyser) Interpreter {
-	frame := newFrame(analyser.Function)
-	for _, param := range analyser.Function.Params {
-		frame.LocalMemory[param.Name()] = symbolic.NewSymbolicVariable(param.Name(), symbolicType(param.Type()))
-	}
-	return Interpreter{CallStack: []CallStackFrame{frame},
-		Analyser:      analyser,
+func (a *Analyser) initialStates() []Interpreter {
+	a.structs = make(map[*types.Struct]*symbolic.StructT)
+	mem := memory.NewSymbolicMemory()
+	states := []Interpreter{{
+		CallStack:     []CallStackFrame{newFrame(a.Function)},
+		Heap:          &mem,
+		Analyser:      a,
 		PathCondition: symbolic.NewBoolConstant(true),
+		locations:     make(map[*symbolic.Ref]memory.Address),
+	}}
+	for _, p := range a.Function.Params {
+		state := &states[0]
+		state.CallStack[0].LocalMemory[p.Name()] = state.input(p.Name(), p.Type())
+	}
+	return states
+}
+func (i *Interpreter) input(name string, t types.Type) expr {
+	typ := i.Analyser.symbolicType(t)
+	switch v := typ.(type) {
+	case symbolic.PtrT:
+		addr := symbolic.NewSymbolicVariable(name, symbolic.IntType)
+		i.require(binary(addr, zero, symbolic.LE))
+		ref := &symbolic.Ref{Addr: addr, ExprType: v.Elem}
+		return ref
+	case *symbolic.StructT, symbolic.ArrayT:
+		return i.Heap.Read(memory.Root(&symbolic.Ref{Addr: symbolic.NewFreshSymbolicVariable(name, symbolic.IntType), ExprType: typ}))
+	default:
+		return symbolic.NewSymbolicVariable(name, typ)
 	}
 }
 
@@ -108,9 +133,18 @@ func (analyser *Analyser) Concretize(state Interpreter) (args []symbolic.Symboli
 	params := analyser.Function.Params
 	terms := make([]symbolic.SymbolicExpression, 0, len(params)+1)
 	for _, param := range params {
-		terms = append(terms, frame.LocalMemory[param.Name()])
+		value := frame.LocalMemory[param.Name()]
+		switch value.(type) {
+		case *memory.StructValue, *memory.ArrayValue:
+			return nil, nil, false
+		}
+		terms = append(terms, value)
 	}
 	if state.Panic == nil && frame.ReturnValue != nil {
+		switch frame.ReturnValue.(type) {
+		case *memory.StructValue, *memory.ArrayValue:
+			return nil, nil, false
+		}
 		terms = append(terms, frame.ReturnValue)
 	}
 
