@@ -13,6 +13,7 @@ import (
 )
 
 type Analyser struct {
+	inputHeap    *memory.SymbolicMemory
 	structs      map[*types.Struct]*symbolic.StructT
 	slices       map[symbolic.ExpressionType]*symbolic.StructT
 	Function     *xssa.Function
@@ -83,6 +84,7 @@ func (a *Analyser) initialStates() []Interpreter {
 	a.structs = make(map[*types.Struct]*symbolic.StructT)
 	a.slices = make(map[symbolic.ExpressionType]*symbolic.StructT)
 	mem := memory.NewSymbolicMemory()
+	a.inputHeap = mem.Clone()
 	states := []Interpreter{{
 		CallStack:     []CallStackFrame{newFrame(a.Function)},
 		Heap:          &mem,
@@ -197,12 +199,7 @@ func (analyser *Analyser) Concretize(state Interpreter) (args []symbolic.Symboli
 		terms = append(terms, frame.ReturnValue)
 	}
 
-	key := sessionKey(state.PathCondition, terms)
-	session, model := analyser.solve(key, state.PathCondition, terms)
-	if model == nil && !key.bitvectors {
-		key.bitvectors = true
-		session, model = analyser.solve(key, state.PathCondition, terms)
-	}
+	session, model := analyser.modelFor(state.PathCondition, terms)
 	if model == nil {
 		return nil, nil, false
 	}
@@ -242,4 +239,14 @@ func newTranslator(key sessionOpt) *translator.Z3Translator {
 		return translator.NewBV64Translator()
 	}
 	return translator.NewIntTranslator()
+}
+
+func (analyser *Analyser) modelFor(condition expr, terms []expr) (*solverSession, *z3.Model) {
+	key := sessionKey(condition, terms)
+	session, model := analyser.solve(key, condition, terms)
+	if model == nil && !key.bitvectors {
+		key.bitvectors = true
+		session, model = analyser.solve(key, condition, terms)
+	}
+	return session, model
 }

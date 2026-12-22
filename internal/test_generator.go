@@ -5,14 +5,14 @@ import (
 	"fmt"
 	"go/format"
 	"go/types"
-	builder "symbolic-execution-course/internal/ssa"
-
 	"maps"
 	"math"
 	"os"
 	"slices"
 	"strconv"
 	"strings"
+
+	builder "symbolic-execution-course/internal/ssa"
 	"symbolic-execution-course/internal/symbolic"
 
 	"golang.org/x/tools/go/ssa"
@@ -24,11 +24,16 @@ type testGenerator struct {
 }
 
 type testCase struct {
-	args   []symbolic.SymbolicExpression
-	result symbolic.SymbolicExpression
-	panic  *PanicInfo
+	state  Interpreter
 	blocks map[*ssa.BasicBlock]int
 	length int
+}
+
+func (c testCase) preferTo(other testCase) bool {
+	if (c.state.Panic == nil) != (other.state.Panic == nil) {
+		return c.state.Panic == nil
+	}
+	return c.length < other.length
 }
 
 func minimize(cases []testCase) []testCase {
@@ -43,7 +48,7 @@ func minimize(cases []testCase) []testCase {
 					gain++
 				}
 			}
-			if gain > bestGain || gain > 0 && gain == bestGain && c.length < cases[best].length {
+			if gain > bestGain || gain > 0 && gain == bestGain && c.preferTo(cases[best]) {
 				best, bestGain = i, gain
 			}
 		}
@@ -61,19 +66,13 @@ func minimize(cases []testCase) []testCase {
 func collectCases(fn *ssa.Function) []testCase {
 	var cases []testCase
 	for _, state := range analyseFunction(fn) {
-		args, result, ok := state.Analyser.Concretize(state)
-		if !ok {
-			continue
-		}
 		blocks := state.CallStack[0].BlockVisits
 		length := 0
 		for _, visits := range blocks {
 			length += visits
 		}
 		cases = append(cases, testCase{
-			args:   args,
-			result: result,
-			panic:  state.Panic,
+			state:  state,
 			blocks: blocks,
 			length: length,
 		})
@@ -92,35 +91,46 @@ func (gen *testGenerator) function(fn *ssa.Function) {
 		name = strings.TrimPrefix(typ, "*") + "_" + name
 		call = "(" + typ + ")." + call
 	}
-	var params []string
-	for _, p := range fn.Params {
-		params = append(params, p.Name())
-	}
 	fmt.Fprintf(&gen.body, "func Test_%s(t *testing.T) {\n", name)
 	for _, c := range collectCases(fn) {
-		gen.testCase(call, params, c)
+		gen.testCase(call, c)
 	}
 	gen.body.WriteString("}\n\n")
 }
 
-func (gen *testGenerator) testCase(function string, params []string, c testCase) {
-	args := make([]string, len(c.args))
-	labels := make([]string, len(c.args))
-	for i, arg := range c.args {
-		args[i] = gen.literal(arg)
-		labels[i] = params[i] + "=" + arg.String()
+func (gen *testGenerator) testCase(function string, c testCase) {
+	frame := c.state.CallStack[0]
+	m := gen.materialize(c.state)
+	args := make([]string, len(frame.Function.Params))
+	labels := make([]string, len(frame.Function.Params))
+	for j, p := range frame.Function.Params {
+		args[j] = m.value(p.Type(), frame.LocalMemory[p.Name()])
+		labels[j] = p.Name() + "=" + args[j]
 	}
 	call := fmt.Sprintf("%s(%s)", function, strings.Join(args, ", "))
 
 	fmt.Fprintf(&gen.body, "t.Run(%q, func(t *testing.T) {\n", strings.Join(labels, ","))
+	gen.body.WriteString(m.setup.String())
 	switch {
-	case c.panic != nil:
-		gen.expectPanic(c.panic.Message)
+	case c.state.Panic != nil:
+		gen.expectPanic(c.state.Panic.Message)
 		fmt.Fprintf(&gen.body, "%s\n", call)
-	case c.result == nil:
+	case frame.ReturnValue == nil:
 		fmt.Fprintf(&gen.body, "%s\n", call)
 	default:
-		gen.expectResult(call, c.result)
+		resultType := frame.Function.Signature.Results().At(0).Type()
+		if _, scalar := resultType.Underlying().(*types.Basic); scalar {
+			gen.expectResult(call, m.eval(frame.ReturnValue))
+		} else {
+			m.heap = c.state.Heap
+			m.setup.Reset()
+			m.names = make(map[objectKey]string)
+			m.prefix = "want"
+			want := m.value(resultType, frame.ReturnValue)
+			gen.body.WriteString(m.setup.String())
+			gen.imports["reflect"] = true
+			fmt.Fprintf(&gen.body, "if got := %s; !reflect.DeepEqual(got, %s) { t.Errorf(\"got %%v, want %%v\", got, %s) }\n", call, want, want)
+		}
 	}
 	gen.body.WriteString("})\n")
 }
@@ -150,6 +160,8 @@ func (gen *testGenerator) expectResult(call string, result symbolic.SymbolicExpr
 
 func (gen *testGenerator) literal(value symbolic.SymbolicExpression) string {
 	switch value := value.(type) {
+	case *symbolic.StringConstant:
+		return strconv.Quote(value.Value)
 	case *symbolic.IntConstant:
 		return strconv.FormatInt(value.Value, 10)
 	case *symbolic.BoolConstant:
