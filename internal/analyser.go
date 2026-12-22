@@ -39,6 +39,10 @@ func Analyse(source string, functionName string) []Interpreter {
 		panic(err)
 	}
 
+	return analyseFunction(function)
+}
+
+func analyseFunction(function *xssa.Function) []Interpreter {
 	analyser := &Analyser{
 		Function:     function,
 		PathSelector: &RandomPathSelector{},

@@ -3,10 +3,10 @@ package internal
 import (
 	"bytes"
 	"fmt"
-	"go/ast"
 	"go/format"
-	"go/parser"
-	"go/token"
+	"go/types"
+	builder "symbolic-execution-course/internal/ssa"
+
 	"maps"
 	"math"
 	"os"
@@ -58,9 +58,9 @@ func minimize(cases []testCase) []testCase {
 	return selected
 }
 
-func collectCases(source, name string) []testCase {
+func collectCases(fn *ssa.Function) []testCase {
 	var cases []testCase
-	for _, state := range Analyse(source, name) {
+	for _, state := range analyseFunction(fn) {
 		args, result, ok := state.Analyser.Concretize(state)
 		if !ok {
 			continue
@@ -81,20 +81,24 @@ func collectCases(source, name string) []testCase {
 	return minimize(cases)
 }
 
-func (gen *testGenerator) function(source string, fn *ast.FuncDecl) {
-	name := fn.Name.Name
-	cases := collectCases(source, name)
+func localType(t types.Type) string {
+	return types.TypeString(t, func(*types.Package) string { return "" })
+}
 
-	var params []string
-	for _, field := range fn.Type.Params.List {
-		for _, paramName := range field.Names {
-			params = append(params, paramName.Name)
-		}
+func (gen *testGenerator) function(fn *ssa.Function) {
+	name, call := fn.Name(), fn.Name()
+	if recv := fn.Signature.Recv(); recv != nil {
+		typ := localType(recv.Type())
+		name = strings.TrimPrefix(typ, "*") + "_" + name
+		call = "(" + typ + ")." + call
 	}
-
+	var params []string
+	for _, p := range fn.Params {
+		params = append(params, p.Name())
+	}
 	fmt.Fprintf(&gen.body, "func Test_%s(t *testing.T) {\n", name)
-	for _, c := range cases {
-		gen.testCase(name, params, c)
+	for _, c := range collectCases(fn) {
+		gen.testCase(call, params, c)
 	}
 	gen.body.WriteString("}\n\n")
 }
@@ -181,23 +185,15 @@ func (gen *testGenerator) file(pkg string) []byte {
 }
 
 func GenerateTestFile(sourceFile string) string {
-	source, err := os.ReadFile(sourceFile)
+	pkg, functions, err := builder.NewBuilder().BuildFile(sourceFile)
 	if err != nil {
 		panic(err)
 	}
-	file, err := parser.ParseFile(token.NewFileSet(), sourceFile, source, 0)
-	if err != nil {
-		panic(err)
-	}
-
 	gen := &testGenerator{imports: map[string]bool{"testing": true}}
-	for _, decl := range file.Decls {
-		if fn, ok := decl.(*ast.FuncDecl); ok {
-			gen.function(string(source), fn)
-		}
+	for _, fn := range functions {
+		gen.function(fn)
 	}
-
-	formatted, err := format.Source(gen.file(file.Name.Name))
+	formatted, err := format.Source(gen.file(pkg))
 	if err != nil {
 		panic(err)
 	}
