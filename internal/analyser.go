@@ -40,29 +40,52 @@ func Analyse(source string, functionName string) []Interpreter {
 		panic(err)
 	}
 
-	return analyseFunction(function)
+	return analyseFunction(function, false)
 }
 
-func analyseFunction(function *xssa.Function) []Interpreter {
+func analyseFunction(function *xssa.Function, forTests bool) []Interpreter {
 	analyser := &Analyser{
 		Function:     function,
 		PathSelector: &RandomPathSelector{},
 		satisfiable:  make(map[symbolic.SymbolicExpression]bool),
 		sessions:     make(map[sessionOpt]*solverSession),
 	}
+	var missing map[edge]bool
+	visitLimit := maxBlockVisits
+	if forTests {
+		analyser.PathSelector = &coverageSelector{}
+		missing = make(map[edge]bool)
+		for _, block := range function.Blocks {
+			for _, succ := range block.Succs {
+				missing[edge{block, succ}] = true
+			}
+		}
+		visitLimit = 2 * maxBlockVisits
+	}
 	for _, state := range analyser.initialStates() {
+		if forTests {
+			state.CallStack[0].edges = map[edge]bool{{nil, function.Blocks[0]}: true}
+		}
 		analyser.push(state)
 	}
 
 	for step := 0; step < maxSteps && analyser.StatesQueue.Len() > 0; step++ {
 		state := heap.Pop(&analyser.StatesQueue).(*Item).value
 		frame := state.CallStack[len(state.CallStack)-1]
-		if frame.BlockVisits[frame.Block] > maxBlockVisits || !analyser.isSatisfiable(state.PathCondition) {
+		if frame.BlockVisits[frame.Block] > visitLimit || !analyser.isSatisfiable(state.PathCondition) {
 			continue
 		}
 
 		if frame.Block == nil {
 			analyser.Results = append(analyser.Results, state)
+			if forTests && state.Panic == nil {
+				for e := range frame.edges {
+					delete(missing, e)
+				}
+				if len(missing) == 0 {
+					break
+				}
+			}
 			continue
 		}
 

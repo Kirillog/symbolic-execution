@@ -25,7 +25,7 @@ type testGenerator struct {
 
 type testCase struct {
 	state  Interpreter
-	blocks map[*ssa.BasicBlock]int
+	edges  map[edge]bool
 	length int
 }
 
@@ -37,14 +37,14 @@ func (c testCase) preferTo(other testCase) bool {
 }
 
 func minimize(cases []testCase) []testCase {
-	covered := make(map[*ssa.BasicBlock]bool)
+	covered := make(map[edge]bool)
 	var selected []testCase
 	for {
 		best, bestGain := -1, 0
 		for i, c := range cases {
 			gain := 0
-			for block := range c.blocks {
-				if !covered[block] {
+			for e := range c.edges {
+				if !covered[e] {
 					gain++
 				}
 			}
@@ -55,8 +55,8 @@ func minimize(cases []testCase) []testCase {
 		if best < 0 {
 			break
 		}
-		for block := range cases[best].blocks {
-			covered[block] = true
+		for e := range cases[best].edges {
+			covered[e] = true
 		}
 		selected = append(selected, cases[best])
 	}
@@ -65,7 +65,7 @@ func minimize(cases []testCase) []testCase {
 
 func collectCases(fn *ssa.Function) []testCase {
 	var cases []testCase
-	for _, state := range analyseFunction(fn) {
+	for _, state := range analyseFunction(fn, true) {
 		blocks := state.CallStack[0].BlockVisits
 		length := 0
 		for _, visits := range blocks {
@@ -73,7 +73,7 @@ func collectCases(fn *ssa.Function) []testCase {
 		}
 		cases = append(cases, testCase{
 			state:  state,
-			blocks: blocks,
+			edges:  state.CallStack[0].edges,
 			length: length,
 		})
 	}

@@ -27,7 +27,10 @@ type PanicInfo struct {
 	Message string
 }
 
+type edge struct{ from, to *ssa.BasicBlock }
+
 type CallStackFrame struct {
+	edges        map[edge]bool
 	Function     *ssa.Function
 	LocalMemory  map[string]symbolic.SymbolicExpression
 	ReturnValue  symbolic.SymbolicExpression
@@ -43,6 +46,9 @@ type CallStackFrame struct {
 }
 
 func (frame *CallStackFrame) enter(block *ssa.BasicBlock) {
+	if frame.edges != nil {
+		frame.edges[edge{frame.Block, block}] = true
+	}
 	frame.PrevBlock = frame.Block
 	frame.Block = block
 	frame.InstrIdx = 0
@@ -58,6 +64,7 @@ func (interpreter Interpreter) Clone() Interpreter {
 	for i, frame := range interpreter.CallStack {
 		frame.callResults = maps.Clone(frame.callResults)
 		frame.LocalMemory = maps.Clone(frame.LocalMemory)
+		frame.edges = maps.Clone(frame.edges)
 		frame.BlockVisits = maps.Clone(frame.BlockVisits)
 		clone.CallStack[i] = frame
 	}
