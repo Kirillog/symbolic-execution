@@ -29,3 +29,9 @@ type RandomPathSelector struct{}
 func (random *RandomPathSelector) CalculatePriority(interpreter Interpreter) int {
 	return rand.Int()
 }
+
+type coverageSelector struct{ BfsPathSelector }
+
+func (s *coverageSelector) CalculatePriority(state Interpreter) int {
+	return s.BfsPathSelector.CalculatePriority(state) + len(state.CallStack[0].edges)*maxBlockVisits
+}

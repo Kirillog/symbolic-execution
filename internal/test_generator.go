@@ -3,16 +3,16 @@ package internal
 import (
 	"bytes"
 	"fmt"
-	"go/ast"
 	"go/format"
-	"go/parser"
-	"go/token"
+	"go/types"
 	"maps"
 	"math"
 	"os"
 	"slices"
 	"strconv"
 	"strings"
+
+	builder "symbolic-execution-course/internal/ssa"
 	"symbolic-execution-course/internal/symbolic"
 
 	"golang.org/x/tools/go/ssa"
@@ -24,99 +24,113 @@ type testGenerator struct {
 }
 
 type testCase struct {
-	args   []symbolic.SymbolicExpression
-	result symbolic.SymbolicExpression
-	panic  *PanicInfo
-	blocks map[*ssa.BasicBlock]int
+	state  Interpreter
+	edges  map[edge]bool
 	length int
 }
 
+func (c testCase) preferTo(other testCase) bool {
+	if (c.state.Panic == nil) != (other.state.Panic == nil) {
+		return c.state.Panic == nil
+	}
+	return c.length < other.length
+}
+
 func minimize(cases []testCase) []testCase {
-	covered := make(map[*ssa.BasicBlock]bool)
+	covered := make(map[edge]bool)
 	var selected []testCase
 	for {
 		best, bestGain := -1, 0
 		for i, c := range cases {
 			gain := 0
-			for block := range c.blocks {
-				if !covered[block] {
+			for e := range c.edges {
+				if !covered[e] {
 					gain++
 				}
 			}
-			if gain > bestGain || gain > 0 && gain == bestGain && c.length < cases[best].length {
+			if gain > bestGain || gain > 0 && gain == bestGain && c.preferTo(cases[best]) {
 				best, bestGain = i, gain
 			}
 		}
 		if best < 0 {
 			break
 		}
-		for block := range cases[best].blocks {
-			covered[block] = true
+		for e := range cases[best].edges {
+			covered[e] = true
 		}
 		selected = append(selected, cases[best])
 	}
 	return selected
 }
 
-func collectCases(source, name string) []testCase {
+func collectCases(fn *ssa.Function) []testCase {
 	var cases []testCase
-	for _, state := range Analyse(source, name) {
-		args, result, ok := state.Analyser.Concretize(state)
-		if !ok {
-			continue
-		}
+	for _, state := range analyseFunction(fn, true) {
 		blocks := state.CallStack[0].BlockVisits
 		length := 0
 		for _, visits := range blocks {
 			length += visits
 		}
 		cases = append(cases, testCase{
-			args:   args,
-			result: result,
-			panic:  state.Panic,
-			blocks: blocks,
+			state:  state,
+			edges:  state.CallStack[0].edges,
 			length: length,
 		})
 	}
 	return minimize(cases)
 }
 
-func (gen *testGenerator) function(source string, fn *ast.FuncDecl) {
-	name := fn.Name.Name
-	cases := collectCases(source, name)
+func localType(t types.Type) string {
+	return types.TypeString(t, func(*types.Package) string { return "" })
+}
 
-	var params []string
-	for _, field := range fn.Type.Params.List {
-		for _, paramName := range field.Names {
-			params = append(params, paramName.Name)
-		}
+func (gen *testGenerator) function(fn *ssa.Function) {
+	name, call := fn.Name(), fn.Name()
+	if recv := fn.Signature.Recv(); recv != nil {
+		typ := localType(recv.Type())
+		name = strings.TrimPrefix(typ, "*") + "_" + name
+		call = "(" + typ + ")." + call
 	}
-
 	fmt.Fprintf(&gen.body, "func Test_%s(t *testing.T) {\n", name)
-	for _, c := range cases {
-		gen.testCase(name, params, c)
+	for _, c := range collectCases(fn) {
+		gen.testCase(call, c)
 	}
 	gen.body.WriteString("}\n\n")
 }
 
-func (gen *testGenerator) testCase(function string, params []string, c testCase) {
-	args := make([]string, len(c.args))
-	labels := make([]string, len(c.args))
-	for i, arg := range c.args {
-		args[i] = gen.literal(arg)
-		labels[i] = params[i] + "=" + arg.String()
+func (gen *testGenerator) testCase(function string, c testCase) {
+	frame := c.state.CallStack[0]
+	m := gen.materialize(c.state)
+	args := make([]string, len(frame.Function.Params))
+	labels := make([]string, len(frame.Function.Params))
+	for j, p := range frame.Function.Params {
+		args[j] = m.value(p.Type(), frame.LocalMemory[p.Name()])
+		labels[j] = p.Name() + "=" + args[j]
 	}
 	call := fmt.Sprintf("%s(%s)", function, strings.Join(args, ", "))
 
 	fmt.Fprintf(&gen.body, "t.Run(%q, func(t *testing.T) {\n", strings.Join(labels, ","))
+	gen.body.WriteString(m.setup.String())
 	switch {
-	case c.panic != nil:
-		gen.expectPanic(c.panic.Message)
+	case c.state.Panic != nil:
+		gen.expectPanic(c.state.Panic.Message)
 		fmt.Fprintf(&gen.body, "%s\n", call)
-	case c.result == nil:
+	case frame.ReturnValue == nil:
 		fmt.Fprintf(&gen.body, "%s\n", call)
 	default:
-		gen.expectResult(call, c.result)
+		resultType := frame.Function.Signature.Results().At(0).Type()
+		if _, scalar := resultType.Underlying().(*types.Basic); scalar {
+			gen.expectResult(call, m.eval(frame.ReturnValue))
+		} else {
+			m.heap = c.state.Heap
+			m.setup.Reset()
+			m.names = make(map[objectKey]string)
+			m.prefix = "want"
+			want := m.value(resultType, frame.ReturnValue)
+			gen.body.WriteString(m.setup.String())
+			gen.imports["reflect"] = true
+			fmt.Fprintf(&gen.body, "if got := %s; !reflect.DeepEqual(got, %s) { t.Errorf(\"got %%v, want %%v\", got, %s) }\n", call, want, want)
+		}
 	}
 	gen.body.WriteString("})\n")
 }
@@ -146,6 +160,8 @@ func (gen *testGenerator) expectResult(call string, result symbolic.SymbolicExpr
 
 func (gen *testGenerator) literal(value symbolic.SymbolicExpression) string {
 	switch value := value.(type) {
+	case *symbolic.StringConstant:
+		return strconv.Quote(value.Value)
 	case *symbolic.IntConstant:
 		return strconv.FormatInt(value.Value, 10)
 	case *symbolic.BoolConstant:
@@ -181,23 +197,15 @@ func (gen *testGenerator) file(pkg string) []byte {
 }
 
 func GenerateTestFile(sourceFile string) string {
-	source, err := os.ReadFile(sourceFile)
+	pkg, functions, err := builder.NewBuilder().BuildFile(sourceFile)
 	if err != nil {
 		panic(err)
 	}
-	file, err := parser.ParseFile(token.NewFileSet(), sourceFile, source, 0)
-	if err != nil {
-		panic(err)
-	}
-
 	gen := &testGenerator{imports: map[string]bool{"testing": true}}
-	for _, decl := range file.Decls {
-		if fn, ok := decl.(*ast.FuncDecl); ok {
-			gen.function(string(source), fn)
-		}
+	for _, fn := range functions {
+		gen.function(fn)
 	}
-
-	formatted, err := format.Source(gen.file(file.Name.Name))
+	formatted, err := format.Source(gen.file(pkg))
 	if err != nil {
 		panic(err)
 	}
