@@ -19,6 +19,7 @@ type Interpreter struct {
 	PathCondition symbolic.SymbolicExpression
 	Heap          *memory.SymbolicMemory
 	locations     map[*symbolic.Ref]memory.Address
+	views         map[*symbolic.Ref]sliceView
 	Panic         *PanicInfo
 }
 
@@ -52,6 +53,7 @@ func (interpreter Interpreter) Clone() Interpreter {
 	clone := interpreter
 	clone.Heap = interpreter.Heap.Clone()
 	clone.locations = maps.Clone(interpreter.locations)
+	clone.views = maps.Clone(interpreter.views)
 	clone.CallStack = make([]CallStackFrame, len(interpreter.CallStack))
 	for i, frame := range interpreter.CallStack {
 		frame.callResults = maps.Clone(frame.callResults)
@@ -78,6 +80,14 @@ func (a *Analyser) symbolicType(tpe types.Type) symbolic.ExpressionType {
 			st.Fields = append(st.Fields, a.symbolicType(t.Field(f).Type()))
 		}
 		return st
+	case *types.Array:
+		return symbolic.ArrayT{Elem: a.symbolicType(t.Elem())}
+	case *types.Slice:
+		elem := a.symbolicType(t.Elem())
+		if a.slices[elem] == nil {
+			a.slices[elem] = &symbolic.StructT{Name: "slice", Fields: []symbolic.ExpressionType{symbolic.IntType, symbolic.ArrayT{Elem: elem}}}
+		}
+		return symbolic.PtrT{Elem: a.slices[elem]}
 	}
 
 	basic, ok := tpe.Underlying().(*types.Basic)
@@ -221,11 +231,34 @@ func (interpreter *Interpreter) interpretDynamically(element ssa.Instruction) []
 		states := interpreter.nonNil(addr.Ref)
 		states[0].Heap.Write(addr, interpreter.resolveExpression(instr.Val))
 		return states
+	case *ssa.MakeSlice:
+		length, capacity := interpreter.resolveExpression(instr.Len), interpreter.resolveExpression(instr.Cap)
+		frame.LocalMemory[instr.Name()] = interpreter.makeSlice(instr.Type(), length, capacity)
+		return interpreter.guard(and(binary(length, zero, symbolic.GE), binary(length, capacity, symbolic.LE)), "makeslice: len out of range")
+	case *ssa.Slice:
+		return interpreter.reslice(instr)
+	case *ssa.IndexAddr:
+		view := interpreter.sequence(instr.X)
+		index := simplify(interpreter.resolveExpression(instr.Index))
+		frame.LocalMemory[instr.Name()] = interpreter.pointer(view.element(index))
+		return interpreter.bounds(index, view.length)
+	case *ssa.Index:
+		index := simplify(interpreter.resolveExpression(instr.Index))
+		frame.LocalMemory[instr.Name()] = interpreter.resolveExpression(instr.X).(*memory.ArrayValue).Element(index)
+		return interpreter.bounds(index, symbolic.NewIntConstant(instr.X.Type().Underlying().(*types.Array).Len()))
 	case *ssa.Panic:
 		interpreter.Panic = &PanicInfo{Message: panicMessage(instr.X)}
 		frame.Block = nil
 	case *ssa.If:
 		condition := interpreter.resolveExpression(instr.Cond)
+		if c, ok := simplify(condition).(*symbolic.BoolConstant); ok {
+			target := frame.Block.Succs[0]
+			if !c.Value {
+				target = frame.Block.Succs[1]
+			}
+			frame.enter(target)
+			break
+		}
 		negation := symbolic.NewLogicalOperation([]symbolic.SymbolicExpression{condition}, symbolic.NOT)
 		return []Interpreter{
 			interpreter.branch(condition, frame.Block.Succs[0]),
@@ -309,6 +342,22 @@ func newFrame(fn *ssa.Function) CallStackFrame {
 
 func (i *Interpreter) call(c *ssa.Call) []Interpreter {
 	common := c.Common()
+	if b, ok := common.Value.(*ssa.Builtin); ok {
+		view := i.sequence(common.Args[0])
+		var result expr
+		switch b.Name() {
+		case "len":
+			result = view.length
+		case "cap":
+			result = view.capacity
+		case "append":
+			return i.appendSlice(c, view, i.sequence(common.Args[1]))
+		default:
+			panic("unsupported builtin " + b.Name())
+		}
+		i.CallStack[len(i.CallStack)-1].LocalMemory[c.Name()] = result
+		return []Interpreter{*i}
+	}
 	if len(i.CallStack) >= maxCallDepth {
 		return nil
 	}
@@ -327,6 +376,47 @@ func (i *Interpreter) call(c *ssa.Call) []Interpreter {
 }
 
 var zero = symbolic.NullAddr
+
+func simplify(value expr) expr {
+	b, ok := value.(*symbolic.BinaryOperation)
+	if !ok {
+		return value
+	}
+	x, ok := simplify(b.Left).(*symbolic.IntConstant)
+	if !ok {
+		return value
+	}
+	y, ok := simplify(b.Right).(*symbolic.IntConstant)
+	if !ok {
+		return value
+	}
+	l, r := x.Value, y.Value
+	switch b.Operator {
+	case symbolic.ADD:
+		return symbolic.NewIntConstant(l + r)
+	case symbolic.SUB:
+		return symbolic.NewIntConstant(l - r)
+	case symbolic.MUL:
+		return symbolic.NewIntConstant(l * r)
+	case symbolic.MOD:
+		if r != 0 {
+			return symbolic.NewIntConstant(l % r)
+		}
+	case symbolic.EQ:
+		return symbolic.NewBoolConstant(l == r)
+	case symbolic.NE:
+		return symbolic.NewBoolConstant(l != r)
+	case symbolic.LT:
+		return symbolic.NewBoolConstant(l < r)
+	case symbolic.LE:
+		return symbolic.NewBoolConstant(l <= r)
+	case symbolic.GT:
+		return symbolic.NewBoolConstant(l > r)
+	case symbolic.GE:
+		return symbolic.NewBoolConstant(l >= r)
+	}
+	return value
+}
 
 func binary(x, y expr, op symbolic.BinaryOperator) expr { return symbolic.NewBinaryOperation(x, y, op) }
 
@@ -368,6 +458,10 @@ func (i *Interpreter) nonNil(ref *symbolic.Ref) []Interpreter {
 	return i.guard(binary(ref, memory.Zero(ref.Type()), symbolic.NE), "invalid memory address or nil pointer dereference")
 }
 
+func (i *Interpreter) bounds(index, length expr) []Interpreter {
+	return i.guard(and(binary(index, zero, symbolic.GE), binary(index, length, symbolic.LT)), "index out of range")
+}
+
 func (i *Interpreter) pointer(addr memory.Address) *symbolic.Ref {
 	ref := &symbolic.Ref{Addr: addr.Ref.Addr, ExprType: addr.Elem}
 	i.locations[ref] = addr
@@ -406,4 +500,137 @@ func (i *Interpreter) load(addr memory.Address) expr {
 		i.require(&symbolic.BinaryOperation{Left: value, Right: zero, Operator: symbolic.LE})
 	}
 	return value
+}
+
+type sliceView struct {
+	data                     memory.Address
+	offset, length, capacity expr
+}
+
+func (v sliceView) element(index expr) memory.Address {
+	if v.offset != zero {
+		index = binary(v.offset, index, symbolic.ADD)
+	}
+	return v.data.Element(simplify(index))
+}
+
+func (i *Interpreter) slice(x expr) sliceView {
+	ref := i.address(x).Ref
+	if v, ok := i.views[ref]; ok {
+		return v
+	}
+	length := i.Heap.GetFieldValue(ref, 0)
+	if ref.Addr == zero {
+		length = zero
+	}
+	nonNil := binary(ref, memory.Zero(ref.Type()), symbolic.NE)
+	i.require(and(binary(length, zero, symbolic.GE), symbolic.NewLogicalOperation([]expr{nonNil, binary(length, zero, symbolic.EQ)}, symbolic.OR)))
+	v := sliceView{memory.Root(ref).Field(1), zero, length, length}
+	i.views[ref] = v
+	return v
+}
+
+func (i *Interpreter) sequence(x ssa.Value) sliceView {
+	value := i.resolveExpression(x)
+	if p, ok := x.Type().Underlying().(*types.Pointer); ok {
+		n := symbolic.NewIntConstant(p.Elem().Underlying().(*types.Array).Len())
+		return sliceView{i.address(value), zero, n, n}
+	}
+	return i.slice(value)
+}
+
+func (i *Interpreter) makeSlice(t types.Type, length, capacity expr) *symbolic.Ref {
+	ref := i.Heap.Allocate(i.Analyser.symbolicType(t).(symbolic.PtrT).Elem)
+	i.Heap.AssignField(ref, 0, length)
+	i.views[ref] = sliceView{memory.Root(ref).Field(1), zero, length, capacity}
+	return ref
+}
+
+func (i *Interpreter) reslice(s *ssa.Slice) []Interpreter {
+	v := i.sequence(s.X)
+	low, high, maxIndex := expr(zero), v.length, v.capacity
+	if s.Low != nil {
+		low = i.resolveExpression(s.Low)
+	}
+	if s.High != nil {
+		high = i.resolveExpression(s.High)
+	}
+	if s.Max != nil {
+		maxIndex = i.resolveExpression(s.Max)
+	}
+	var result expr
+	if s.Low == nil && s.High == nil && s.Max == nil && types.Identical(s.Type(), s.X.Type()) {
+		result = i.resolveExpression(s.X)
+	} else {
+		length := binary(high, low, symbolic.SUB)
+		if low == zero {
+			length = high
+		}
+		capacity := binary(maxIndex, low, symbolic.SUB)
+		ref := i.makeSlice(s.Type(), length, capacity)
+		offset := v.offset
+		if low != zero {
+			offset = binary(offset, low, symbolic.ADD)
+		}
+		i.views[ref] = sliceView{v.data, offset, length, capacity}
+		result = ref
+	}
+	i.CallStack[len(i.CallStack)-1].LocalMemory[s.Name()] = result
+	return i.guard(and(binary(low, zero, symbolic.GE), binary(low, high, symbolic.LE), binary(high, maxIndex, symbolic.LE), binary(maxIndex, v.capacity, symbolic.LE)), "slice bounds out of range")
+}
+
+func (i *Interpreter) appendSlice(c *ssa.Call, dst, src sliceView) []Interpreter {
+	count, ok := simplify(src.length).(*symbolic.IntConstant)
+	if !ok {
+		var states []Interpreter
+		for n := int64(0); n < maxBlockVisits; n++ {
+			size := symbolic.NewIntConstant(n)
+			branch := i.assume(binary(src.length, size, symbolic.EQ))
+			fixed := src
+			fixed.length = size
+			states = append(states, branch.appendSlice(c, dst, fixed)...)
+		}
+		return states
+	}
+	if count.Value == 0 {
+		i.CallStack[len(i.CallStack)-1].LocalMemory[c.Name()] = i.resolveExpression(c.Common().Args[0])
+		return []Interpreter{*i}
+	}
+	if count.Value < 0 {
+		return nil
+	}
+	length := simplify(binary(dst.length, count, symbolic.ADD))
+	fits := binary(length, dst.capacity, symbolic.LE)
+	values := make([]expr, count.Value)
+	for j := range values {
+		values[j] = i.Heap.Read(src.element(symbolic.NewIntConstant(int64(j))))
+	}
+	var states []Interpreter
+	for _, reuse := range []bool{true, false} {
+		cond := fits
+		if !reuse {
+			cond = symbolic.NewLogicalOperation([]expr{fits}, symbolic.NOT)
+		}
+		if known, ok := simplify(fits).(*symbolic.BoolConstant); ok && known.Value != reuse {
+			continue
+		}
+		state := i.assume(cond)
+		ref := state.makeSlice(c.Type(), length, length)
+		out := state.views[ref]
+		if reuse {
+			out = dst
+			out.length = length
+		} else {
+			state.Heap.Write(out.data, state.Heap.Read(dst.data))
+			out.offset = dst.offset
+		}
+		state.views[ref] = out
+		for j, value := range values {
+			index := binary(dst.length, symbolic.NewIntConstant(int64(j)), symbolic.ADD)
+			state.Heap.Write(out.element(index), value)
+		}
+		state.CallStack[len(state.CallStack)-1].LocalMemory[c.Name()] = ref
+		states = append(states, state)
+	}
+	return states
 }

@@ -14,6 +14,7 @@ import (
 
 type Analyser struct {
 	structs      map[*types.Struct]*symbolic.StructT
+	slices       map[symbolic.ExpressionType]*symbolic.StructT
 	Function     *xssa.Function
 	StatesQueue  PriorityQueue
 	PathSelector PathSelector
@@ -76,6 +77,7 @@ func (analyser *Analyser) push(state Interpreter) {
 
 func (a *Analyser) initialStates() []Interpreter {
 	a.structs = make(map[*types.Struct]*symbolic.StructT)
+	a.slices = make(map[symbolic.ExpressionType]*symbolic.StructT)
 	mem := memory.NewSymbolicMemory()
 	states := []Interpreter{{
 		CallStack:     []CallStackFrame{newFrame(a.Function)},
@@ -83,6 +85,7 @@ func (a *Analyser) initialStates() []Interpreter {
 		Analyser:      a,
 		PathCondition: symbolic.NewBoolConstant(true),
 		locations:     make(map[*symbolic.Ref]memory.Address),
+		views:         make(map[*symbolic.Ref]sliceView),
 	}}
 	for _, p := range a.Function.Params {
 		state := &states[0]
@@ -97,6 +100,9 @@ func (i *Interpreter) input(name string, t types.Type) expr {
 		addr := symbolic.NewSymbolicVariable(name, symbolic.IntType)
 		i.require(binary(addr, zero, symbolic.LE))
 		ref := &symbolic.Ref{Addr: addr, ExprType: v.Elem}
+		if _, ok := t.Underlying().(*types.Slice); ok {
+			i.slice(ref)
+		}
 		return ref
 	case *symbolic.StructT, symbolic.ArrayT:
 		return i.Heap.Read(memory.Root(&symbolic.Ref{Addr: symbolic.NewFreshSymbolicVariable(name, symbolic.IntType), ExprType: typ}))
