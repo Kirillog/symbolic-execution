@@ -88,11 +88,50 @@ func (a *Analyser) initialStates() []Interpreter {
 		views:         make(map[*symbolic.Ref]sliceView),
 	}}
 	for _, p := range a.Function.Params {
-		state := &states[0]
-		state.CallStack[0].LocalMemory[p.Name()] = state.input(p.Name(), p.Type())
+		iface, isInterface := p.Type().Underlying().(*types.Interface)
+		if !isInterface {
+			for j := range states {
+				state := &states[j]
+				state.CallStack[0].LocalMemory[p.Name()] = state.input(p.Name(), p.Type())
+			}
+			continue
+		}
+		var next []Interpreter
+		for _, state := range states {
+			for _, t := range a.implementations(iface) {
+				branch := state.Clone()
+				branch.CallStack[0].LocalMemory[p.Name()] = &boxed{SymbolicExpression: branch.input(p.Name(), t), dynamic: t}
+				next = append(next, branch)
+			}
+			state.CallStack[0].LocalMemory[p.Name()] = memory.Zero(a.symbolicType(p.Type()))
+			next = append(next, state)
+		}
+		states = next
 	}
 	return states
 }
+
+func (a *Analyser) implementations(iface *types.Interface) []types.Type {
+	if iface.NumMethods() == 0 {
+		return nil
+	}
+	var result []types.Type
+	for _, member := range a.Function.Pkg.Members {
+		named, ok := member.(*xssa.Type)
+		if !ok || types.IsInterface(named.Type()) {
+			continue
+		}
+		t := named.Type()
+		if !types.Implements(t, iface) {
+			t = types.NewPointer(t)
+		}
+		if types.Implements(t, iface) {
+			result = append(result, t)
+		}
+	}
+	return result
+}
+
 func (i *Interpreter) input(name string, t types.Type) expr {
 	typ := i.Analyser.symbolicType(t)
 	switch v := typ.(type) {
@@ -141,14 +180,14 @@ func (analyser *Analyser) Concretize(state Interpreter) (args []symbolic.Symboli
 	for _, param := range params {
 		value := frame.LocalMemory[param.Name()]
 		switch value.(type) {
-		case *memory.StructValue, *memory.ArrayValue:
+		case *memory.StructValue, *memory.ArrayValue, *boxed:
 			return nil, nil, false
 		}
 		terms = append(terms, value)
 	}
 	if state.Panic == nil && frame.ReturnValue != nil {
 		switch frame.ReturnValue.(type) {
-		case *memory.StructValue, *memory.ArrayValue:
+		case *memory.StructValue, *memory.ArrayValue, *boxed:
 			return nil, nil, false
 		}
 		terms = append(terms, frame.ReturnValue)

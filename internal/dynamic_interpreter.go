@@ -137,7 +137,9 @@ func (interpreter *Interpreter) interpretDynamically(element ssa.Instruction) []
 			panic(fmt.Sprintf("unsupported binary operator %s", instr.Op))
 		}
 		left, right := interpreter.resolveExpression(instr.X), interpreter.resolveExpression(instr.Y)
-		if _, pointer := left.Type().(symbolic.PtrT); pointer {
+		if _, boxedValue := left.(*boxed); boxedValue {
+			frame.LocalMemory[instr.Name()] = symbolic.NewBoolConstant(op == symbolic.NE)
+		} else if _, pointer := left.Type().(symbolic.PtrT); pointer {
 			frame.LocalMemory[instr.Name()] = interpreter.comparePointers(left, right, op)
 		} else {
 			frame.LocalMemory[instr.Name()] = binary(left, right, op)
@@ -216,6 +218,7 @@ func (interpreter *Interpreter) interpretDynamically(element ssa.Instruction) []
 	case *ssa.Extract:
 		frame.LocalMemory[instr.Name()] = frame.callResults[instr.Tuple.(*ssa.Call)][instr.Index]
 	case *ssa.MakeInterface:
+		frame.LocalMemory[instr.Name()] = &boxed{interpreter.resolveExpression(instr.X), instr.X.Type()}
 	case *ssa.Convert:
 		frame.LocalMemory[instr.Name()] = interpreter.resolveExpression(instr.X)
 	case *ssa.Alloc:
@@ -327,6 +330,10 @@ func (interpreter *Interpreter) resolveExpression(value ssa.Value) symbolic.Symb
 }
 
 type expr = symbolic.SymbolicExpression
+type boxed struct {
+	symbolic.SymbolicExpression
+	dynamic types.Type
+}
 
 const maxCallDepth = 50
 
@@ -363,6 +370,14 @@ func (i *Interpreter) call(c *ssa.Call) []Interpreter {
 	}
 	fn := common.StaticCallee()
 	var args []expr
+	if common.IsInvoke() {
+		receiver, ok := i.resolveExpression(common.Value).(*boxed)
+		if !ok {
+			return i.fail("nil interface method call")
+		}
+		fn = c.Parent().Prog.LookupMethod(receiver.dynamic, common.Method.Pkg(), common.Method.Name())
+		args = append(args, receiver.SymbolicExpression)
+	}
 	for _, arg := range common.Args {
 		args = append(args, i.resolveExpression(arg))
 	}
@@ -421,6 +436,9 @@ func simplify(value expr) expr {
 func binary(x, y expr, op symbolic.BinaryOperator) expr { return symbolic.NewBinaryOperation(x, y, op) }
 
 func (i *Interpreter) comparePointers(x, y expr, op symbolic.BinaryOperator) expr {
+	if _, ok := y.(*boxed); ok {
+		return symbolic.NewBoolConstant(op == symbolic.NE)
+	}
 	a, b := i.address(x), i.address(y)
 	if a.Slot != b.Slot || len(a.Indices) != len(b.Indices) || a.Ref.Type() != b.Ref.Type() {
 		return symbolic.NewBoolConstant(op == symbolic.NE)
